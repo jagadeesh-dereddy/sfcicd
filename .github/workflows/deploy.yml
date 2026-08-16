@@ -1,0 +1,129 @@
+# ===================================================================
+# DEPLOY — runs on merge (push) to develop / release / main
+# Strategy: attempt Quick Deploy using the Job ID validated in the PR
+# (fast, deploys the exact validated package). If no usable Job ID is
+# found (e.g. >10 days old, org state changed, direct push), fall back
+# to a fresh delta deployment with tests.
+# ===================================================================
+name: Deploy
+
+on:
+  push:
+    branches: [develop, release, main]
+    paths:
+      - 'force-app/**'
+
+# Serialize deployments per branch — never two deploys to one org at once
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: read   # to read the validation Job ID comment
+
+jobs:
+  resolve-environment:
+    runs-on: ubuntu-latest
+    outputs:
+      env_name: ${{ steps.map.outputs.env_name }}
+    steps:
+      - id: map
+        run: |
+          case "${{ github.ref_name }}" in
+            develop) echo "env_name=SIT"  >> "$GITHUB_OUTPUT" ;;
+            release) echo "env_name=UAT"  >> "$GITHUB_OUTPUT" ;;
+            main)    echo "env_name=PROD" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unsupported branch" && exit 1 ;;
+          esac
+
+  deploy:
+    needs: resolve-environment
+    runs-on: ubuntu-latest
+    # GitHub Environment gives us per-org secrets AND (for PROD) a
+    # required-reviewers approval gate configured in repo settings.
+    environment: ${{ needs.resolve-environment.outputs.env_name }}
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Salesforce CLI
+        run: |
+          npm install --global @salesforce/cli
+          sf version
+
+      - name: Authenticate to target org (JWT Bearer Flow)
+        run: |
+          echo "${{ secrets.SF_JWT_KEY }}" > server.key
+          sf org login jwt \
+            --client-id "${{ secrets.SF_CLIENT_ID }}" \
+            --jwt-key-file server.key \
+            --username "${{ secrets.SF_USERNAME }}" \
+            --instance-url "${{ secrets.SF_INSTANCE_URL }}" \
+            --alias target-org
+          rm -f server.key
+
+      - name: Find validated Job ID from merged PR
+        id: jobid
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR_NUMBER=$(gh pr list --repo ${{ github.repository }} \
+            --state merged --search "${{ github.sha }}" \
+            --json number --jq '.[0].number' || true)
+          if [[ -n "${PR_NUMBER:-}" && "$PR_NUMBER" != "null" ]]; then
+            JOB_ID=$(gh pr view "$PR_NUMBER" --repo ${{ github.repository }} \
+              --json comments \
+              --jq '[.comments[].body | capture("sf-validation-id: (?<id>0Af[a-zA-Z0-9]+)").id] | last' || true)
+            echo "JOB_ID=${JOB_ID:-}" >> "$GITHUB_OUTPUT"
+            echo "Found PR #$PR_NUMBER, validation Job ID: ${JOB_ID:-none}"
+          else
+            echo "JOB_ID=" >> "$GITHUB_OUTPUT"
+            echo "No merged PR found for this SHA (direct push?)."
+          fi
+
+      - name: Quick Deploy (validated package)
+        id: quick
+        if: steps.jobid.outputs.JOB_ID != ''
+        continue-on-error: true
+        run: |
+          sf project deploy quick \
+            --job-id "${{ steps.jobid.outputs.JOB_ID }}" \
+            --target-org target-org \
+            --wait 60
+
+      - name: Build delta package (fallback path)
+        id: delta
+        if: steps.jobid.outputs.JOB_ID == '' || steps.quick.outcome == 'failure'
+        run: |
+          chmod +x scripts/build-delta.sh
+          # Diff against the previous state of this branch (the push event
+          # gives us the before-SHA); fall back to last commit on first push.
+          BASE="${{ github.event.before }}"
+          if ! git cat-file -e "$BASE" 2>/dev/null || [[ "$BASE" =~ ^0+$ ]]; then
+            BASE="HEAD~1"
+          fi
+          ./scripts/build-delta.sh "$BASE" "HEAD"
+
+      - name: Full deploy with tests (fallback path)
+        if: steps.delta.outcome == 'success' && steps.delta.outputs.HAS_CHANGES == 'true'
+        run: |
+          sf project deploy start \
+            --source-dir changed-sources/force-app \
+            --test-level RunLocalTests \
+            --target-org target-org \
+            --wait 90
+
+      - name: Fail workflow if both paths failed
+        if: steps.jobid.outputs.JOB_ID != '' && steps.quick.outcome == 'failure' && steps.delta.outcome != 'success'
+        run: |
+          echo "::error::Quick Deploy failed and fallback delta deploy did not run/succeed."
+          exit 1
+
+      - name: Post-deploy smoke check
+        run: |
+          sf org display --target-org target-org
+          sf data query --query "SELECT Id, Status FROM DeployRequest ORDER BY CreatedDate DESC LIMIT 1" \
+            --use-tooling-api --target-org target-org || true

@@ -1,0 +1,115 @@
+# ===================================================================
+# PR VALIDATION — runs on every Pull Request (check-only, no deploy)
+# Branch model:
+#   feature/* -> develop  : validated against SIT org
+#   develop   -> release  : validated against UAT org
+#   release   -> main     : validated against PROD org
+# On success, the validation Job ID is posted as a PR comment so the
+# deploy workflow can attempt a Quick Deploy after merge.
+# ===================================================================
+name: PR Validate
+
+on:
+  pull_request:
+    branches: [develop, release, main]
+    paths:
+      - 'force-app/**'
+
+# Never run two validations for the same PR at once; cancel stale runs
+concurrency:
+  group: pr-validate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write   # to post the validation Job ID comment
+
+jobs:
+  resolve-environment:
+    runs-on: ubuntu-latest
+    outputs:
+      env_name: ${{ steps.map.outputs.env_name }}
+    steps:
+      - id: map
+        run: |
+          case "${{ github.base_ref }}" in
+            develop) echo "env_name=SIT"  >> "$GITHUB_OUTPUT" ;;
+            release) echo "env_name=UAT"  >> "$GITHUB_OUTPUT" ;;
+            main)    echo "env_name=PROD" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unsupported base branch" && exit 1 ;;
+          esac
+
+  validate:
+    needs: resolve-environment
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve-environment.outputs.env_name }}
+    steps:
+      - name: Checkout (full history for merge-base diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Salesforce CLI
+        run: |
+          npm install --global @salesforce/cli
+          sf version
+
+      - name: Authenticate to target org (JWT Bearer Flow)
+        run: |
+          echo "${{ secrets.SF_JWT_KEY }}" > server.key
+          sf org login jwt \
+            --client-id "${{ secrets.SF_CLIENT_ID }}" \
+            --jwt-key-file server.key \
+            --username "${{ secrets.SF_USERNAME }}" \
+            --instance-url "${{ secrets.SF_INSTANCE_URL }}" \
+            --alias target-org
+          rm -f server.key
+
+      - name: Build delta package (git diff, no plugins)
+        id: delta
+        run: |
+          chmod +x scripts/build-delta.sh
+          ./scripts/build-delta.sh "origin/${{ github.base_ref }}" "HEAD"
+
+      - name: Validate deployment (check-only with tests)
+        id: validation
+        if: steps.delta.outputs.HAS_CHANGES == 'true'
+        run: |
+          TEST_FLAGS="--test-level RunLocalTests"
+          # Prefer targeted tests when we could derive them (faster, still safe
+          # for lower envs; keep RunLocalTests for PROD validations)
+          if [[ -s runTests.txt && "${{ needs.resolve-environment.outputs.env_name }}" != "PROD" ]]; then
+            TESTS=$(paste -sd' ' runTests.txt | sed 's/[^ ]*/--tests &/g')
+            TEST_FLAGS="--test-level RunSpecifiedTests $TESTS"
+          fi
+
+          sf project deploy validate \
+            --source-dir changed-sources/force-app \
+            $TEST_FLAGS \
+            --target-org target-org \
+            --wait 90 \
+            --json | tee validate-result.json
+
+          JOB_ID=$(jq -r '.result.id' validate-result.json)
+          echo "JOB_ID=$JOB_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Post validation Job ID for Quick Deploy
+        if: steps.delta.outputs.HAS_CHANGES == 'true' && success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr comment ${{ github.event.pull_request.number }} \
+            --repo ${{ github.repository }} \
+            --body "sf-validation-id: ${{ steps.validation.outputs.JOB_ID }} (env: ${{ needs.resolve-environment.outputs.env_name }}, sha: ${{ github.event.pull_request.head.sha }})"
+
+      - name: Upload validation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-${{ github.event.pull_request.number }}
+          path: |
+            delta-manifest.txt
+            deleted-files.txt
+            runTests.txt
+          if-no-files-found: ignore
+          retention-days: 14
